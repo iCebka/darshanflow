@@ -4,6 +4,9 @@ Run from the repository root: python3 -m unittest discover -s tests -v
 A simulated srun exercises task metadata without requiring a Slurm cluster.
 """
 import json
+from contextlib import redirect_stdout
+from datetime import datetime
+from io import StringIO
 import os
 from pathlib import Path
 import shutil
@@ -14,7 +17,9 @@ from unittest.mock import patch
 
 import yaml
 
+from darshanflow import DarshanFlowError
 from darshanflow.builder import build_campaign, bundle_path, _compute_build_id
+from darshanflow.runner import run_campaign
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -22,6 +27,67 @@ REPO = Path(__file__).resolve().parents[1]
 
 def read_fields(path):
     return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+
+
+class BuildTimestampTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / ".darshanflow").mkdir()
+        (self.root / ".darshanflow/manifest.json").write_text("{}")
+        cfg = yaml.safe_load((REPO / "example-schema1.yaml").read_text())
+        cfg["darshan"] = {"enabled": False}
+        for target in ("local", "slurm"):
+            cfg["execution"][target]["enabled"] = True
+        self.source = yaml.safe_dump(cfg).encode()
+        (self.root / "campaign.yaml").write_bytes(self.source)
+
+    def build_at(self, seconds, target="all"):
+        with patch("darshanflow.builder.datetime") as clock, redirect_stdout(StringIO()):
+            clock.now.return_value = datetime(2026, 12, 8, 3, 30, seconds)
+            build_campaign(self.root, target)
+        return bundle_path(self.root)
+
+    def test_timestamp_and_rebuild_reuse(self):
+        first = self.build_at(1, "local")
+        self.assertEqual(first.name, f"build-20261208_033001-{_compute_build_id(self.source)}")
+        self.assertIn(f"# Build: {first.name}", (first / "local.sh").read_text())
+        second = self.build_at(2, "slurm")
+        self.assertEqual(first, second)
+        self.assertTrue((second / "local.sh").is_file())
+        self.assertTrue((second / "slurm.sh").is_file())
+        self.assertEqual(list((self.root / "launchers").iterdir()), [first])
+
+    def test_dispatch_matches_hash_not_latest_timestamp(self):
+        first = self.build_at(1)
+        (self.root / "campaign.yaml").write_bytes(self.source + b"# changed\n")
+        second = self.build_at(2)
+        self.assertNotEqual(first, second)
+        (self.root / "campaign.yaml").write_bytes(self.source)
+        for target in ("local", "slurm"):
+            output = StringIO()
+            with redirect_stdout(output):
+                run_campaign(self.root, target, dry_run=True)
+            self.assertIn(str(first / f"{target}.sh"), output.getvalue())
+            self.assertNotIn(second.name, output.getvalue())
+        self.assertTrue(second.is_dir())
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_old_bundle_preserved_and_rebuild_required(self):
+        with patch("darshanflow.builder.BUILD_FORMAT_VERSION", "2"):
+            old = self.root / "launchers" / f"build-{_compute_build_id(self.source)}"
+        old.mkdir(parents=True)
+        (old / "campaign.yaml").write_bytes(self.source)
+        (old / "local.sh").write_text("# old launcher\n")
+        with self.assertRaisesRegex(DarshanFlowError, "no build bundle matches"):
+            run_campaign(self.root, "local", dry_run=True)
+        self.assertEqual(list(old.parent.iterdir()), [old])
+        new = self.build_at(1, "local")
+        self.assertNotEqual(old, new)
+        self.assertEqual((old / "local.sh").read_text(), "# old launcher\n")
+        with redirect_stdout(StringIO()):
+            run_campaign(self.root, "local", dry_run=True)
 
 
 @unittest.skipUnless(shutil.which("gcc") and Path("/usr/bin/time").is_file(),
