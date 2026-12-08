@@ -119,7 +119,7 @@ my-campaign/
 ├── campaign.yaml                  # the only file you edit
 ├── .darshanflow/manifest.json     # marks the directory as a campaign
 ├── data/  scripts/
-├── launchers/build-<ID>/          # one bundle per exact campaign.yaml content
+├── launchers/build-<YYYYMMDD_HHMMSS>-<ID>/          # one bundle per exact campaign.yaml content
 │   ├── campaign.yaml              # byte-for-byte snapshot
 │   ├── local.sh  slurm.sh
 │   └── darshan_env.conf           # only in generated mode
@@ -563,12 +563,12 @@ Before execution, the campaign must be built:
 python cli.py build campaign/ --target slurm
 ```
 
-A build validates the configuration and creates an immutable launcher bundle:
+A build validates the configuration and creates a launcher bundle:
 
 ```text
 campaign/
 └── launchers/
-    └── build-c15473fc79e1/
+    └── build-20260915_064900-c15473fc79e1/
         ├── campaign.yaml
         ├── darshan_env.conf
         └── slurm.sh
@@ -576,8 +576,14 @@ campaign/
 
 
 
-The build ID is derived from the exact `campaign.yaml` contents. Therefore, the
-bundle identifies the exact configuration from which it was generated.
+The build ID is derived from the exact `campaign.yaml` contents, the
+DarshanFlow version and the builder format version. The timestamp records the
+first creation of that bundle in local time, using the same format as run IDs.
+Rebuilding an identical configuration reuses its bundle and timestamp, even
+when building an additional target. `run` resolves the matching hash, not the
+newest timestamp. Bundles from earlier builder versions are preserved but
+require a new `build` before dispatch through the updated CLI. The `# Build:`
+header in each run's copied `launcher.sh` identifies its originating bundle.
 
 The generated Slurm launcher contains the requested scheduler configuration,
 environment setup, virtual environment activation, workload invocation, and
@@ -686,7 +692,7 @@ Here is the status of the directory of the described example at the end of the l
 ├── data
 │   └── mc_normalized_rntuple_10M.h5
 ├── launchers
-│   └── build-c15473fc79e1
+│   └── build-20260915_064900-c15473fc79e1
 │       ├── campaign.yaml
 │       ├── darshan_env.conf
 │       └── slurm.sh
@@ -853,7 +859,7 @@ python3 cli.py run local-campaign --target local
 ```
 
 The build validates the configuration and creates
-`launchers/build-<ID>/local.sh`, a configuration snapshot, and
+`launchers/build-<YYYYMMDD_HHMMSS>-<ID>/local.sh`, a configuration snapshot, and
 `darshan_env.conf` in generated mode. Rebuild after any `campaign.yaml` change,
 including comments. `--dry-run` checks the matching bundle and prints its Bash
 command; it does not run setup, check script or dataset existence, or test
