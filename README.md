@@ -127,7 +127,9 @@ my-campaign/
     ├── config.yaml  launcher.sh   # provenance copied by the launcher
     ├── darshan_env.conf
     ├── logs/<case>.txt            # workload stdout/stderr
-    ├── darshan_logs/<case>/       # raw *.darshan, never modified
+    ├── darshan_logs/<case>/        # raw *.darshan, only when enabled
+    ├── timings/<case>.txt          # GNU time, for every case
+    ├── timings/<case>.execution.txt # backend, hostname and Slurm identifiers
     └── analysis/<case>/           # created by `analyze`, rebuilt on every run
 ```
 
@@ -305,7 +307,9 @@ variables exported before the workload starts, while `setup.slurm` contains
 site-specific shell commands executed on Slurm systems.
 
 `sanity_imports` is diagnostic: DarshanFlow imports the listed Python modules
-and prints their resolved locations before running the experiment.
+and prints their resolved locations before running the experiment. These imports
+are outside the timed workload; leave the list empty for overhead benchmarks
+where warming caches or loading libraries beforehand is undesirable.
 
 
 #### Darshan instrumentation
@@ -331,7 +335,33 @@ system. With `nonmpi: true`, DarshanFlow enables instrumentation for non-MPI
 applications, and `dxt: true` enables DXT tracing.
 
 When `config.mode` is `generated`, DarshanFlow creates `darshan_env.conf` from
-the remaining configuration entries.
+the remaining configuration entries. The generated file explicitly enables or
+disables `DXT_POSIX` and `DXT_MPIIO` according to `dxt`. In external mode the
+user remains responsible for the contents of the external configuration,
+including its DXT directives.
+
+To run without Darshan, use:
+
+```yaml
+darshan:
+  enabled: false
+```
+
+The launcher clears inherited `DARSHAN_*` and `DXT_*` variables and removes
+conventional `libdarshan*.so*` entries (including filesystem symlinks to them)
+from `LD_PRELOAD` before setup and again after setup, before sanity imports.
+Other preload libraries are preserved. Runtime overrides should be specified
+through the campaign's Darshan settings or its configuration file, not inherited
+from the site environment. When enabled, Darshan's environment and library are
+passed only to the workload via `env`, not to `srun`, GNU time or `tee`.
+The disabled configuration needs no Darshan library or configuration file.
+
+This isolates normal dynamic preloading, not instrumentation that is already
+linked into a binary or injected independently by the site (e.g. a loader
+configuration or scheduler plugin). Nonstandard library aliases that cannot be
+resolved as filesystem paths are not recognized. A launcher started with Darshan
+already loaded cannot unload its own mapping. Validate the workload's loaded
+libraries on the execution node before using results as an uninstrumented baseline.
 
 Record limits can be configured per module:
 
@@ -436,6 +466,54 @@ execution:
 For this campaign, local execution is disabled and Slurm is enabled.
 DarshanFlow translates these values into the corresponding `#SBATCH`
 directives when generating the Slurm launcher.
+
+#### Workload timing
+
+Every case is measured using GNU `/usr/bin/time` on the execution host, inside
+`srun` for Slurm and outside the instrumented environment. GNU time is required
+on the execution host even when Darshan is disabled. No additional YAML keys
+are needed. The measured interval includes process startup, execution, exit
+and any Darshan finalization performed before the process exits. Setup commands,
+sanity imports, queue time and job-step startup are not part of that interval.
+
+`timings/<case>.txt` contains key-value records:
+
+```text
+elapsed_s=244.73
+user_s=238.12
+system_s=3.82
+max_rss_kb=1843200
+exit_code=0
+```
+
+The numbers are illustrative. GNU time normally reports elapsed time in
+hundredths of a second; `max_rss_kb` is not the simultaneous memory sum of all
+workers. A failed or killed command may produce additional diagnostic lines or
+an incomplete timing file. The launcher's existing exit-status policy is
+unchanged; inspect the workload log, timing record and scheduler status.
+
+`timings/<case>.execution.txt` contains the backend, job ID, step ID and hostname.
+The Slurm identifiers are captured inside the task, and are empty if unavailable.
+After job completion they can be used to recover scheduler accounting, for example:
+
+```bash
+sacct -j JOB_ID --format=JobIDRaw,State,ElapsedRaw,Start,End,AllocCPUS,TotalCPU,MaxRSS,ExitCode --parsable2
+```
+
+Application-specific timestamps remain in `logs/<case>.txt`. Darshan runtime
+and I/O metrics remain in the raw logs when instrumentation is enabled. These
+are distinct measurement boundaries; the Darshan runtime is not a substitute
+for the common external elapsed time. Cross-run comparisons, phase extraction
+and repetitions remain external to DarshanFlow.
+
+Launcher tests (Linux, Bash, GNU time, gcc and PyYAML):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests use a dynamically loaded probe library and simulated Slurm, not the
+actual Darshan runtime or a production Slurm cluster.
 
 #### Post-experiment analysis
 
@@ -791,6 +869,8 @@ local-campaign/runs/hdf5_<YYYYMMDD_HHMMSS>/
 ├── config.yaml  launcher.sh  darshan_env.conf
 ├── logs/workers_1.txt  logs/workers_2.txt
 ├── darshan_logs/workers_1/  darshan_logs/workers_2/
+├── timings/workers_1.txt  timings/workers_2.txt
+├── timings/workers_1.execution.txt  timings/workers_2.execution.txt
 └── analysis/workers_1/  analysis/workers_2/
 ```
 
@@ -808,7 +888,8 @@ python3 cli.py analyze local-campaign --run latest --graphs none
 
 The run's `config.yaml` snapshot selects metrics and graphs. For a workload-only
 check, set `darshan.enabled: false`, rebuild, and run locally; this produces
-workload output but no Darshan logs and cannot be processed by `analyze`.
+workload output and timing records but no Darshan logs and cannot be processed
+by `analyze`.
 
 ## Standalone analysis and post-processing
 
@@ -940,7 +1021,7 @@ and graph layouts. Metrics cover POSIX counters, excluding MPI-IO and DXT traces
 
 ## Troubleshooting
 
-DarshanFlow is still under active development. When a campaign fails, first determine whether the problem happened during the build, workload execution, Darshan instrumentation, or post-processing. A run directory keeps the configuration snapshot, launcher, workload output, raw Darshan logs, and analysis output, so most problems can be investigated without modifying generated files.
+DarshanFlow is still under active development. When a campaign fails, first determine whether the problem happened during the build, workload execution, Darshan instrumentation, or post-processing. A run directory keeps the configuration snapshot, launcher, workload output, external timings, raw Darshan logs, and analysis output, so most problems can be investigated without modifying generated files.
 
 ### PyDarshan and `libdarshan-util` version mismatch
 
