@@ -58,23 +58,29 @@ BUILD_FORMAT_VERSION)[:12]`.
 - It rejects experiment keys or environment variables that would overwrite
   shell variables the launcher uses (`PATH`, `SLURM_*`, `RUN_ID`, ...).
 - In `generated` mode it writes `darshan_env.conf` from `darshan.config`. In
-  `external` mode it points the launcher at your file.
+  `external` mode it points the launcher at your file. Generated configurations
+  explicitly enable or disable DXT modules.
 
 Each generated launcher (`local.sh`, `slurm.sh`) does the following, in order:
 
 1. Finds its bundle and the campaign root (`$localdir`) from its own path, so
    it works from any CWD. `slurm.sh` falls back to the build-time path when
    sbatch runs a spooled copy.
-2. Runs `environment.setup.<target>` verbatim, activates the venv, exports
-   variables and runs the sanity imports.
+2. Removes inherited Darshan settings and preload entries, preserving unrelated
+   preload libraries. Runs `environment.setup.<target>` verbatim, activates
+   the venv, exports variables, cleans instrumentation again, then runs sanity
+   imports.
 3. Sets `SCRIPT`, `DATA_PATH` and the experiment variables, and builds
    `WORKLOAD_ARGS`.
-4. Checks that the Darshan library exists, then creates
-   `runs/<format>_<timestamp>/` and copies `config.yaml`, `launcher.sh` and the
-   Darshan config into it.
-5. For each case, sets `DARSHAN_LOGDIR`, sets `LD_PRELOAD` only around the
-   workload, and runs `python3` (wrapped in `srun --ntasks=1` on Slurm). The
-   output is teed to `logs/<case>.txt`.
+4. Creates `runs/<format>_<timestamp>/` and copies `config.yaml`, `launcher.sh`
+   and the generated Darshan config (if applicable).
+5. For each case, records execution metadata inside the task, then uses GNU
+   `/usr/bin/time` outside `env ... python3` (inside `srun --ntasks=1` on Slurm).
+   Darshan settings and the preload library are passed only to the workload
+   when enabled. Output is teed to `logs/<case>.txt`; elapsed time, CPU time,
+   RSS and exit status go to `timings/<case>.txt`. Scheduler identifiers and
+   hostname go to `timings/<case>.execution.txt`. The launcher exit policy
+   is unchanged.
 
 Paths inside the campaign are written relative to `$localdir`, so the
 campaign can be moved. External paths stay absolute.

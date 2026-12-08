@@ -31,7 +31,7 @@ from darshanflow.config import (
 )
 
 # Bump whenever generated artifacts change for an identical campaign.yaml.
-BUILD_FORMAT_VERSION = "1"
+BUILD_FORMAT_VERSION = "2"
 BUILD_ID_LENGTH = 12
 LAUNCHERS_DIR = "launchers"
 # Public alias of the execution targets, used by cli.py and runner.py.
@@ -43,13 +43,14 @@ _SBATCH_OPTIONS = (
 )
 # Entries DarshanFlow itself writes into a bundle or a run directory.
 _BUNDLE_ENTRIES = {CONFIG_FILE, *(f"{target}.sh" for target in TARGETS)}
-_RUN_ENTRIES = {"config.yaml", "launcher.sh", "logs", "darshan_logs"}
+_RUN_ENTRIES = {"config.yaml", "launcher.sh", "logs", "darshan_logs", "timings"}
 
 # Shell variables defined by every generated launcher.
 _LAUNCHER_VARIABLES = {
     "BUNDLE_DIR", "LAUNCHER_FILE", "localdir", "VENV", "SCRIPT", "DATA_DIR", "DATA_FILE",
     "DATA_PATH", "WORKFLOW", "WORKLOAD_ARGS", "CPUS_PER_TASK", "RUN_ID", "OUTPUT_DIR",
-    "WORKERS", "w", "LOG_FILE", "CASE_ARGS",
+    "WORKERS", "w", "LOG_FILE", "CASE_ARGS", "TIMING_FILE", "EXECUTION_FILE",
+    "DARSHAN_LIBRARY", "DARSHAN_ENV",
 }
 _DARSHAN_VARIABLES = {
     "LD_PRELOAD", "DARSHAN_CONFIG_PATH", "DARSHAN_ENABLE_NONMPI", "DXT_ENABLE_IO_TRACE",
@@ -223,6 +224,7 @@ def _render_launcher(target: str, config: dict, root: Path, bundle: Path) -> str
     slurm = config["execution"]["slurm"] if target == "slurm" else None
     blocks = [
         _render_header(bundle, slurm),
+        _render_instrumentation_cleanup(),
         _render_locate(bundle, slurm is not None),
         *_render_environment(config["environment"], target, root),
         _render_workload(config, root),
@@ -271,6 +273,7 @@ def _render_locate(bundle: Path, slurm: bool) -> list[str]:
             "    # sbatch runs a spooled copy of this script: use the bundle",
             "    # location recorded at build time.",
             f"    BUNDLE_DIR={shlex.quote(str(bundle))}",
+            '    LAUNCHER_FILE="$BUNDLE_DIR/slurm.sh"',
             "fi",
         ]
     return lines + [
@@ -304,6 +307,8 @@ def _render_environment(environment: dict | None, target: str, root: Path) -> li
             *(f"export {name}={shlex.quote(value)}"
               for name, value in environment["variables"].items()),
         ])
+    blocks.append(["# Remove instrumentation introduced by site setup or venv activation.",
+                   "darshanflow_clean_instrumentation"])
     if environment["sanity_imports"]:
         blocks.append([
             "# Sanity imports (diagnostic only): interpreter and module locations.",
@@ -373,7 +378,7 @@ def _render_run_directory(config: dict, root: Path) -> list[str]:
         "    exit 1",
         "fi",
         'mkdir -p "$localdir/runs"',
-        'mkdir "$OUTPUT_DIR" "$OUTPUT_DIR/logs"',
+        'mkdir "$OUTPUT_DIR" "$OUTPUT_DIR/logs" "$OUTPUT_DIR/timings"',
     ]
     if config["darshan"]["enabled"]:
         lines.append('mkdir "$OUTPUT_DIR/darshan_logs"')
@@ -390,20 +395,93 @@ def _render_run_directory(config: dict, root: Path) -> list[str]:
     return lines
 
 
+def _render_instrumentation_cleanup() -> list[str]:
+    """Remove inherited Darshan settings, preserving other preload libraries.
+
+    Conventional Darshan runtime names and filesystem symlinks are recognized.
+    A library already loaded into the launcher or linked into a workload cannot
+    be unloaded by editing the environment of future child processes.
+    """
+    return r'''# Keep inherited Darshan instrumentation out of helper processes and baselines.
+darshanflow_clean_instrumentation() {
+    local entry resolved var
+    local -a entries=() kept=()
+    # The Linux dynamic loader accepts spaces and colons as separators.
+    IFS=' :' read -r -a entries <<< "${LD_PRELOAD:-}"
+    for entry in "${entries[@]}"; do
+        [[ -n "$entry" ]] || continue
+        case "${entry##*/}" in
+            libdarshan*.so*) continue ;;
+        esac
+        # Resolve path aliases without preloading any library into readlink.
+        if [[ "$entry" == */* ]]; then
+            resolved=$(LD_PRELOAD= readlink -f -- "$entry" 2>/dev/null) || resolved=""
+            case "${resolved##*/}" in
+                libdarshan*.so*) continue ;;
+            esac
+        fi
+        kept+=("$entry")
+    done
+    if ((${#kept[@]})); then
+        local IFS=:
+        export LD_PRELOAD="${kept[*]}"
+    else
+        unset LD_PRELOAD
+    fi
+    # These namespaces belong to Darshan; do not carry runtime overrides
+    # (including disable flags, DXT triggers, log paths) across campaigns.
+    for var in "${!DARSHAN_@}" "${!DXT_@}"; do
+        unset "$var"
+    done
+}
+darshanflow_clean_instrumentation'''.splitlines()
+
+
 def _render_darshan_environment(config: dict, root: Path) -> list[str]:
-    """Export the Darshan runtime settings; LD_PRELOAD is set per workload case."""
+    """Prepare assignments for env, not exports inherited by launcher helpers."""
     darshan = config["darshan"]
     if not darshan["enabled"]:
-        return []
+        return ["# Baseline: no Darshan runtime assignments.", "DARSHAN_ENV=()"]
     generated = _generated_config_path(config, root)
-    # A generated config is used from its run-local copy; an external one in place.
     config_path = (_join_var("OUTPUT_DIR", generated.name) if generated is not None
                    else _render_path(darshan["config"]["path"], root))
     return [
-        "# Darshan instrumentation",
-        f"export DARSHAN_CONFIG_PATH={config_path}",
-        "export DARSHAN_ENABLE_NONMPI=1" if darshan["nonmpi"] else "unset DARSHAN_ENABLE_NONMPI",
-        "export DXT_ENABLE_IO_TRACE=1" if darshan["dxt"] else "unset DXT_ENABLE_IO_TRACE",
+        "# Darshan settings passed only to the workload and its descendants.",
+        f"DARSHAN_LIBRARY={_render_path(darshan['library'], root)}",
+        f"DARSHAN_CONFIG_PATH={config_path}",
+        "DARSHAN_ENV=(",
+        '    "DARSHAN_CONFIG_PATH=$DARSHAN_CONFIG_PATH"',
+        *(["    DARSHAN_ENABLE_NONMPI=1"] if darshan["nonmpi"] else []),
+        *(["    DXT_ENABLE_IO_TRACE=1"] if darshan["dxt"] else []),
+        ")",
+    ]
+
+
+def _render_timing(slurm: bool) -> list[str]:
+    """Run the same uninstrumented timing wrapper inside each task or locally.
+
+    Capture scheduler identifiers in the task environment, not the batch shell.
+    The workload command follows the first three positional parameters.
+    """
+    # Key-value metadata avoids an extra process before the timed workload.
+    task = r'''# Record execution context before starting the workload clock.
+execution_file=$1
+timing_file=$2
+backend=$3
+shift 3
+# Read the actual task node hostname, rather than a possibly inherited value.
+IFS= read -r node_hostname < /proc/sys/kernel/hostname || node_hostname=${HOSTNAME:-}
+printf 'backend=%s\njob_id=%s\nstep_id=%s\nhostname=%s\n' \
+    "$backend" "${SLURM_JOB_ID:-}" "${SLURM_STEP_ID:-}" "$node_hostname" > "$execution_file"
+exec /usr/bin/time -o "$timing_file" \
+    -f 'elapsed_s=%e\nuser_s=%U\nsystem_s=%S\nmax_rss_kb=%M\nexit_code=%x' \
+    "$@"'''
+    prefix = (["srun \\", "    --cpu-bind=cores \\", "    --ntasks=1 \\",
+               '    --cpus-per-task="$CPUS_PER_TASK" \\'] if slurm else [])
+    backend = "slurm" if slurm else "local"
+    return prefix + [
+        f"    bash -c {shlex.quote(task)} darshanflow-timed-task \\",
+        f'    "$EXECUTION_FILE" "$TIMING_FILE" {backend} \\',
     ]
 
 
@@ -413,11 +491,12 @@ def _render_execution(config: dict, root: Path, slurm: bool) -> list[str]:
     sweep = config["sweep"]
     case = "workers_${w}" if sweep else "run"
 
-    body = [f'LOG_FILE="$OUTPUT_DIR/logs/{case}.txt"']
+    body = [f'LOG_FILE="$OUTPUT_DIR/logs/{case}.txt"',
+            f'TIMING_FILE="$OUTPUT_DIR/timings/{case}.txt"',
+            f'EXECUTION_FILE="$OUTPUT_DIR/timings/{case}.execution.txt"']
     if darshan["enabled"]:
         body += [
-            f'export DARSHAN_LOGDIR="$OUTPUT_DIR/darshan_logs/{case}"',
-            'export DARSHAN_LOGPATH="$DARSHAN_LOGDIR"',
+            f'DARSHAN_LOGDIR="$OUTPUT_DIR/darshan_logs/{case}"',
             'mkdir "$DARSHAN_LOGDIR"',
         ]
     body += [
@@ -425,19 +504,17 @@ def _render_execution(config: dict, root: Path, slurm: bool) -> list[str]:
         'echo "----------------------------------------------------------------"',
         *(['echo "Running with Workers: $w"'] if sweep else []),
         'echo "Log: $LOG_FILE"',
+        'echo "Timing: $TIMING_FILE"',
     ]
+    body += _render_timing(slurm)
+    body += ['    env "${DARSHAN_ENV[@]}" \\']
     if darshan["enabled"]:
-        # Preload Darshan only around the workload so that helper commands
-        # (mkdir, cp, ...) never produce Darshan logs.
-        body.append(f"export LD_PRELOAD={_render_path(darshan['library'], root)}")
-    if slurm:
-        body += ["srun \\", "    --cpu-bind=cores \\", "    --ntasks=1 \\",
-                 '    --cpus-per-task="$CPUS_PER_TASK" \\', '    python3 "$SCRIPT" \\']
-    else:
-        body.append('python3 "$SCRIPT" \\')
-    body += ['    "${CASE_ARGS[@]}" \\', '    2>&1 | tee "$LOG_FILE"']
-    if darshan["enabled"]:
-        body.append("unset LD_PRELOAD")
+        body += [
+            '    "LD_PRELOAD=$DARSHAN_LIBRARY${LD_PRELOAD:+:$LD_PRELOAD}" \\',
+            '    "DARSHAN_LOGDIR=$DARSHAN_LOGDIR" \\',
+            '    "DARSHAN_LOGPATH=$DARSHAN_LOGDIR" \\',
+        ]
+    body += ['    python3 "$SCRIPT" "${CASE_ARGS[@]}" \\', '    2>&1 | tee "$LOG_FILE"']
 
     lines = [
         'echo "Starting Test..."',
@@ -474,9 +551,9 @@ def _render_darshan_config(darshan: dict) -> str:
             for i, item in enumerate(config[key])
         )
 
-    lines = ["# enable DXT modules, which are off by default"]
-    if darshan["dxt"]:
-        lines.append("MOD_ENABLE      DXT_POSIX,DXT_MPIIO")
+    lines = ["# Explicit DXT module selection for this campaign.",
+             "MOD_ENABLE      DXT_POSIX,DXT_MPIIO" if darshan["dxt"]
+             else "MOD_DISABLE     DXT_POSIX,DXT_MPIIO"]
     lines += [
         "",
         "# allocate 4096 file records for POSIX and MPI-IO modules",
