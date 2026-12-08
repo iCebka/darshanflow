@@ -75,7 +75,7 @@ def _resolve_launcher(root: Path, source: bytes, bundle: Path, target: str) -> P
     name = bundle.relative_to(root)
     if not bundle.is_dir():
         raise DarshanFlowError(
-            f"no build bundle matches the current {CONFIG_FILE} (expected {name})\n"
+            f"no build bundle matches the current {CONFIG_FILE}\n"
             f"{CONFIG_FILE} or the DarshanFlow/builder version may have changed since the last build.\n"
             "Run `build` again before running the campaign."
         )

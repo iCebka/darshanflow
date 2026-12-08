@@ -48,8 +48,11 @@ normalized nested dict. Validation is strict:
 ## builder.py: `build`
 
 This module turns a valid config into a **build bundle**
-`launchers/build-<ID>/`. The ID is `sha256(campaign.yaml bytes + version +
-BUILD_FORMAT_VERSION)[:12]`.
+`launchers/build-<YYYYMMDD_HHMMSS>-<ID>/`. The ID is `sha256(campaign.yaml bytes + version +
+BUILD_FORMAT_VERSION)[:12]`. The timestamp uses local time and records the
+first creation of the bundle. Rebuilding the same identity reuses its path;
+`run` resolves by hash, not by timestamp. Older builder versions require
+a new build; their bundles are left untouched.
 
 - It renders everything in memory first and only then writes files
   atomically. A failed build writes nothing.

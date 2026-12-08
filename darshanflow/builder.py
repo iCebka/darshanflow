@@ -2,16 +2,17 @@
 
 build_campaign() validates campaign.yaml through config.py (the only schema
 authority), renders every requested artifact in memory, and only then writes
-a deterministic build bundle:
+a timestamped build bundle with a deterministic identity:
 
-    launchers/build-<ID>/
+    launchers/build-<YYYYMMDD_HHMMSS>-<ID>/
         campaign.yaml        byte-for-byte snapshot of the source
         local.sh, slurm.sh   requested and enabled targets
         darshan_env.conf     generated Darshan config (generated mode only)
 
 <ID> derives from the exact campaign.yaml bytes, the DarshanFlow version and
 BUILD_FORMAT_VERSION. Bundles are provenance and are never deleted;
-rebuilding the same configuration rewrites identical artifacts in place.
+rebuilding the same configuration reuses the original creation timestamp and
+rewrites identical artifacts in place.
 
 Launchers never depend on the working directory: they locate their bundle
 from their own path, and the campaign root (localdir) two levels above it.
@@ -21,7 +22,9 @@ absolute. Nothing is executed and no configured path must exist at build time.
 
 import hashlib
 import os
+import re
 import shlex
+from datetime import datetime
 from pathlib import Path
 
 from darshanflow import DarshanFlowError, __version__
@@ -31,7 +34,7 @@ from darshanflow.config import (
 )
 
 # Bump whenever generated artifacts change for an identical campaign.yaml.
-BUILD_FORMAT_VERSION = "2"
+BUILD_FORMAT_VERSION = "3"
 BUILD_ID_LENGTH = 12
 LAUNCHERS_DIR = "launchers"
 # Public alias of the execution targets, used by cli.py and runner.py.
@@ -121,10 +124,30 @@ def build_campaign(path: str | Path = ".", target: str = "all") -> list[Path]:
 
 
 def bundle_path(root: Path, source: bytes | None = None) -> Path:
-    """Return the bundle directory for `source` (default: the current campaign.yaml bytes)."""
+    """Resolve the existing bundle for `source`, or plan a new timestamped path.
+
+    The timestamp is assigned on first build, not on each lookup or rebuild.
+    Only the hash identifies the configuration and builder version.
+    This function does not create directories.
+    """
     if source is None:
         source = (root / CONFIG_FILE).read_bytes()
-    return root / LAUNCHERS_DIR / f"build-{_compute_build_id(source)}"
+    build_id = _compute_build_id(source)
+    launchers = root / LAUNCHERS_DIR
+    matches = sorted(
+        path for path in launchers.glob(f"build-????????_??????-{build_id}")
+        if path.is_dir()
+        and re.fullmatch(rf"build-[0-9]{{8}}_[0-9]{{6}}-{build_id}", path.name)
+    )
+    if len(matches) > 1:
+        raise DarshanFlowError(
+            f"multiple build bundles match the current {CONFIG_FILE} (ID {build_id}): "
+            + ", ".join(path.name for path in matches)
+        )
+    if matches:
+        return matches[0]
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return launchers / f"build-{timestamp}-{build_id}"
 
 
 def launcher_path(root: Path, target: str) -> Path:
